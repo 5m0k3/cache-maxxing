@@ -181,3 +181,29 @@ test('the last user message is cut at 4,000 characters in the facts', async () =
   expect(f.lastUserMessage!.length).toBe(4_000 + ' [cut]'.length)
   expect(f.lastUserMessage!.endsWith(' [cut]')).toBe(true)
 })
+
+// Issue #15: the app puts its own reminder ahead of what the user typed, in the same row.
+const REMINDER = `<system-reminder>\n${'The session has no project folder. '.repeat(80)}\n</system-reminder>`
+
+test('a message that follows a system reminder in the same row is still the user\'s (issue #15)', async () => {
+  const rows = [user(`${REMINDER}\nCompare these two libraries.`)]
+  expect(extractFacts(rows).lastUserMessage).toBe('Compare these two libraries.')
+  expect(renderTranscript(rows)).toMatch(/^### user\n```\nCompare these two libraries\./)
+})
+
+test('a row that is only a reminder is still not the user', async () => {
+  expect(extractFacts([user(REMINDER)]).lastUserMessage).toBe(undefined)
+})
+
+test('an app event that follows a system reminder is still not the user', async () => {
+  for (const event of ['<side-sessions-event>\nA session finished.\n</side-sessions-event>', '<cross-session-message from="x">\nDone.\n</cross-session-message>', '<create-pr-command>\n## Overview\n</create-pr-command>']) {
+    const rows = [user('Fix the login bug.'), user(`${REMINDER}\n${event}`)]
+    expect(extractFacts(rows).lastUserMessage).toBe('Fix the login bug.')
+    expect(renderTranscript(rows)).toContain('### system signal (not the user)')
+  }
+})
+
+test('tool-result rows with no text are left out and never push a real message past the limit', async () => {
+  expect(renderTranscript([user('Hello'), user('')])).toBe('### user\n```\nHello\n```')
+  expect(renderTranscript([user('The very first ask'), ...Array.from({ length: 200 }, () => user(''))])).toContain('The very first ask')
+})

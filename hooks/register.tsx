@@ -6,8 +6,8 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { Rec } from '../types'
 import { assembleBrief, briefPrompt, extractFacts, handoffPath, isValidBrief, parseSkill, savingsLine, seedLine, transcriptGuess } from './handoff'
 import type { Numbers } from './handoff'
-import { type Learned, PRICES_DATE, WAITING, isDevCopy, addStats, bundledPrices, costs, decide, fromSessionStart, haikuUsd, handoffSaving, newerVersion, priceOf, readSettings, compactPrefix, sendWarning, setLearned, setPriceOverride, statsFromTranscript, statsText, sumStats, ttlFor, ttlFromUsage, validatePrices } from './logic'
-import type { Stats } from './logic'
+import { type Learned, PRICES_DATE, WAITING, isDevCopy, addStats, bundledPrices, costs, decide, fromSessionStart, haikuUsd, handoffSaving, isSameModel, lastReply, newerVersion, priceOf, pricesFromDocs, readSettings, compactPrefix, sendWarning, setLearned, setPriceOverride, statsFromTranscript, statsText, sumStats, ttlFor, ttlFromUsage, validatePrices } from './logic'
+import type { Settings, Stats } from './logic'
 
 const KEEP_MS = 7 * 24 * 60 * 60 * 1000 // saved chats older than this are pruned; an older chat refills on resume
 const STATS_KEEP_MS = 90 * 24 * 60 * 60 * 1000 // a chat's /cmaxx-stats counts (your call); then folded into st:retired
@@ -15,6 +15,7 @@ const TOMBSTONE_MS = 365 * 24 * 60 * 60 * 1000 // a retired chat's marker, so a 
 const DAY_MS = 24 * 60 * 60 * 1000
 const MAX_READ = 4 * 1024 * 1024 // $.fs.read refuses bigger files
 const REPO_RAW = 'https://raw.githubusercontent.com/5m0k3/cache-maxxing/main'
+const PRICING_PAGE = 'https://platform.claude.com/docs/en/about-claude/pricing.md'
 const SEED_MS = 30_000 // a handoff line older than this is stale: a later /clear of your own gets an empty box
 // An error for a reply: its message only, never a cut-off "Error: …" dump
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err)).slice(0, 200)
@@ -29,13 +30,18 @@ const hidden = atom({ plugin: 'cache-maxxing', key: 'hidden' } as const, false)
 
 // Module variables survive /clear ($.state does not): the handoff line waiting for the
 // fresh chat, and the transcript path from the latest SessionStart.
-let pendingSeed: { line: string; at: number } | undefined
+let pendingSeed: { line: string; at: number; from: string } | undefined // from: the old chat, whose box it must not go in
 let transcriptPath: string | undefined
 let isNewChat = false // the next main reply is a fresh chat's first: its cache write is a fresh start's size
 let compactSummary: number | undefined // the last /compact's summary tokens (chars / 4), until the next main request measures what came back with it
 let savedFor: number | undefined // the expired cache a handoff saving was counted for: a second handoff of it saves nothing more
 
-// Clipboard first; if that fails too, a toast shows the line to copy by hand.
+// Which chat is open and on which model, checked each second (followChat): Team and Enterprise
+// organizations keep every classic.* event from plugins a person installs (issue #14).
+let openedId: string | undefined // the chat whose start was handled
+let arrivingId: string | undefined // a new chat seen one tick ago: classic.SessionStart, where it runs, goes first
+let chatModel: { id: string; model: string } | undefined
+
 // Adds one sample of a size learned from your own chats and puts the new median in use.
 async function learn($: EngineInterface, key: Learned, x: unknown) {
   const had = await $.store.get(key).catch(() => undefined)
@@ -44,6 +50,7 @@ async function learn($: EngineInterface, key: Learned, x: unknown) {
   await $.store.set(key, xs).catch(() => {})
 }
 
+// Clipboard first; if that fails too, a toast shows the line to copy by hand.
 async function copyOrSay($: EngineInterface, line: string) {
   const c = await $.ui.copy({ text: line }).catch(() => ({ isCopied: false }))
   $.ui.toast(c.isCopied ? `Handoff line copied. Paste it into a new chat: ${line}` : `Start a new chat and send: ${line}`)
@@ -123,10 +130,14 @@ async function prune($: EngineInterface) {
 // turn's end (or when /cmaxx-stats asks); All chats is summed from these keys when asked.
 // shortcut: a crash mid-turn loses that turn's counts; write per step if that ever matters.
 const pending = new Map<string, Partial<Stats>>()
-let isInteractive = true // claude -p, the SDK and observer sessions aren't counted
+let isInteractive = false // session.start says; true only in the terminal
+
+// Someone is using this chat. VS Code and the desktop app start as "not interactive" too, and draw on
+// a surface soon after; claude -p, the SDK and observer sessions never do, and aren't counted (F87)
+const isCounted = async ($: EngineInterface) => isInteractive || (await $.session.surfaces().catch(() => [])).length > 0
 
 async function count($: EngineInterface, d: Partial<Stats>, sessionId?: string) {
-  if (!isInteractive) return
+  if (!(await isCounted($))) return
   const key = `st:${sessionId ?? (await $.session.id())}`
   pending.set(key, addStats(pending.get(key), d, 0))
 }
@@ -145,11 +156,15 @@ async function flush($: EngineInterface) {
   }
 }
 
+let unfilled: { sessionId: string; path: string; ttlMin: number; isFork: boolean } | undefined // opened before its app attached: tried again at its next request
+
 // A chat this plugin hasn't counted from its start: read its history from the transcript once
 // (4 MiB at most, $.fs.read's limit), adding only what live counting hasn't already. Too big to
 // read: counted from now on, and /cmaxx-stats says "since <date>".
 async function fillIn($: EngineInterface, sessionId: string, path: string | undefined, ttlMin: number, isFork: boolean) {
-  if (!isInteractive || !path) return
+  unfilled = undefined
+  if (!path) return
+  if (!(await isCounted($))) return void (unfilled = { sessionId, path, ttlMin, isFork })
   const key = `st:${sessionId}`
   const have = (await $.store.get(key)) as Stats | undefined
   if (have?.isFilled || have?.partialSince) return
@@ -164,6 +179,75 @@ async function fillIn($: EngineInterface, sessionId: string, path: string | unde
     ? { ...addStats(have, {}, now), partialSince: have?.since ?? now }
     : { ...addStats(null, statsFromTranscript(String(await $.fs.read(path)), ttlMin), now), isFilled: true }
   await $.store.set(key, { ...chat, at: now })
+}
+
+async function fillLate($: EngineInterface) {
+  if (unfilled) await fillIn($, unfilled.sessionId, unfilled.path, unfilled.ttlMin, unfilled.isFork).catch(() => {})
+}
+
+// The fresh chat a /cmaxx-handoff opened: put the line in its box; sending stays the user's.
+async function putSeed($: EngineInterface) {
+  const seed = pendingSeed
+  pendingSeed = undefined
+  if (!seed || (await $.clock.now()) - seed.at >= SEED_MS) return
+  void $.prompt.fill({ text: seed.line })
+    .then(f => (f.isFilled ? undefined : copyOrSay($, seed.line)))
+    .catch(() => copyOrSay($, seed.line))
+}
+
+// A real model switch drops the cache at once: re-price on the new model now.
+async function switchModel($: EngineInterface, prev: Rec, model: string, prefix: number, settings: Settings) {
+  await save($, {
+    ...prev,
+    model,
+    prefix,
+    ttlMin: ttlFromUsage(settings.memoryMinutes, {}, prev.ttlMin),
+    window: (await $.session.usage()).context.window || prev.window,
+    resetBy: 'model',
+    warned: false,
+  })
+}
+
+// After a compact: the size is estimated, never read from usage(), which still holds the size before it (issue #11).
+async function compacted($: EngineInterface, chars: number) {
+  const prev = await read($, last)
+  if (!prev) return
+  compactSummary = Math.round(chars / 4)
+  await save($, { ...prev, prefix: compactPrefix(chars, prev.prefix), out: 0, resetBy: 'compact', warned: false })
+}
+
+// What classic.SessionStart does, for a chat it never announced: the saved record, else the last reply in
+// the transcript (up to 4 MiB); its history for /cmaxx-stats; a waiting handoff line.
+async function openChat($: EngineInterface, id: string, settings: Settings) {
+  if (pendingSeed?.from !== id) await putSeed($)
+  const path = (await $.session.info().catch(() => undefined))?.transcriptPath
+  if (path) transcriptPath = path
+  if (!(await adopt($, null, id))) {
+    const file = path ? await $.fs.stat(path).catch(() => undefined) : undefined
+    const text = path && file && (file.size ?? 0) <= MAX_READ ? String(await $.fs.read(path)) : undefined
+    isNewChat = !!path && (!file || (text !== undefined && !text.includes('"usage"')))
+    const found = text ? lastReply(text, settings) : null
+    if (found) await adopt($, { ...found, window: (await $.session.usage()).context.window || undefined }, id)
+  }
+  // shortcut: a fork's transcript says nothing of its parent (F83), so here its copied history is counted
+  // again in /cmaxx-stats; pass isFork once an event plugins still get says so
+  await fillIn($, id, path, ttlFor(settings.memoryMinutes), false)
+}
+
+async function followChat($: EngineInterface, settings: Settings) {
+  const id = await $.session.id()
+  if (id !== openedId) {
+    if (id !== arrivingId) return void (arrivingId = id)
+    openedId = id
+    await openChat($, id, settings)
+  }
+  const model = await $.session.model()
+  const was = chatModel
+  chatModel = { id, model }
+  if (was?.id !== id || was.model === model) return
+  const prev = await read($, last)
+  // the same model: classic.PostModelSwitch already did it, or a resume restored the chat's own
+  if (prev && !isSameModel(prev.model, model)) await switchModel($, prev, model, prev.prefix, settings)
 }
 
 // Prices /cmaxx-update saved, checked again on load: a bad or stale table is ignored.
@@ -182,12 +266,13 @@ export const register: Register = (on, options) => {
     // commands and ticker first: a broken store must never cost the user the bar or the commands
     await $.command.register({ name: 'cmaxx', description: 'Show or hide the cache-maxxing bar' })
     await $.command.register({ name: 'cmaxx-handoff', description: 'Summarize this chat with Haiku (the expired cache is never resent) and start a fresh chat from it' })
-    await $.command.register({ name: 'cmaxx-update', description: 'Update cache-maxxing to the latest version, or refresh its model prices (reads this plugin\'s GitHub files; sends nothing)' })
+    await $.command.register({ name: 'cmaxx-update', description: 'Update cache-maxxing to the latest version, or refresh its model prices (reads this plugin\'s GitHub files and Anthropic\'s pricing page; sends nothing)' })
     await $.command.register({ name: 'cmaxx-stats', description: 'Show what cache-maxxing counted: handoff savings, cold rebuilds, cache hit rate, for this chat and all chats' })
     // Each second: redraw the bar (it computes from the wall clock, so sleep or a
     // paused timer can't drift it) and pop up once when a big chat's cache expires.
     $.clock.every(1000, () => {
       void (async () => {
+        await followChat($, settings).catch(() => {})
         const rec = await read($, last)
         if (!rec) return
         await update($, tick, n => n + 1)
@@ -210,20 +295,13 @@ export const register: Register = (on, options) => {
   // Older chats and chats resumed inside a running app: Claude Code says how long
   // ago the last reply was and how big the chat is, so the bar can show at once.
   on('classic.SessionStart', async ($, e, next) => {
+    if (e.session_id) openedId = e.session_id // announced: followChat has nothing to do for it
     if (e.transcript_path) transcriptPath = e.transcript_path
     isNewChat = (e.source === 'startup' || e.source === 'clear') && typeof e.seconds_since_last_response !== 'number'
     if (e.session_id) await fillIn($, e.session_id, e.transcript_path, ttlFor(settings.memoryMinutes), e.source === 'fork').catch(() => {})
     if (e.source === 'clear') {
       await save($, null, e.session_id)
-      // the fresh chat a /cmaxx-handoff opened: put the line in its box; sending stays the user's
-      const seed = pendingSeed
-      pendingSeed = undefined
-      if (seed && (await $.clock.now()) - seed.at < SEED_MS) {
-        const line = seed.line
-        void $.prompt.fill({ text: line })
-          .then(f => (f.isFilled ? undefined : copyOrSay($, line)))
-          .catch(() => copyOrSay($, line))
-      }
+      await putSeed($)
     } else if (typeof e.seconds_since_last_response === 'number' && e.context_tokens) {
       const now = await $.clock.now()
       const prev = await read($, last)
@@ -241,16 +319,31 @@ export const register: Register = (on, options) => {
   }).catch(($, e, next) => next(e)) // fail open: never get in Claude Code's way
 
   on('turn.step', async function* ($, e, next) {
+    if (e.agentId) return yield* next(e)
+    await fillLate($) // before the request, so its reply isn't in the transcript yet
     const startedAt = await $.clock.now() // the cache is refreshed when the request starts
-    const r = yield* next(e)
-    if (!e.agentId && r.usage) {
+    const prev = await read($, last) // before the clock restarts below: it says whether this reply paid for a rebuild
+    const stream = next(e)
+    let isAnswering = false
+    for await (const chunk of stream) {
+      // the first content proves the request reached the model ('engine' may be a retry marker): restart the
+      // clock now, or it runs on, even to a false "expired" pop-up, until a long reply ends (F84)
+      if (!isAnswering && chunk.kind !== 'engine') {
+        isAnswering = true
+        const now = await read($, last)
+        if (now) await save($, { ...now, at: startedAt, warned: false, resetBy: undefined }).catch(() => {})
+      }
+      yield chunk
+    }
+    const r = await stream.result
+    if (r.usage) {
       const u = r.usage
-      const prev = await read($, last)
       const ttlMin = ttlFromUsage(settings.memoryMinutes, u, prev?.ttlMin)
       await save($, {
         at: startedAt,
         prefix: u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens + u.output_tokens,
-        out: u.output_tokens,
+        // after a tool call the turn's own next request writes this output, so your next message only reads it (F85)
+        out: r.stopReason === 'tool_use' ? 0 : u.output_tokens,
         model: u.model,
         read: u.cache_read_input_tokens,
         write: u.cache_creation_input_tokens,
@@ -261,13 +354,13 @@ export const register: Register = (on, options) => {
       })
       if (isNewChat) {
         isNewChat = false
-        if (isInteractive) await learn($, 'fresh', u.cache_creation_input_tokens)
+        if (await isCounted($)) await learn($, 'fresh', u.cache_creation_input_tokens)
       }
       if (compactSummary !== undefined) {
         // the first request after a /compact: what came back besides the summary (issue #11)
         const add = u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens - compactSummary
         compactSummary = undefined
-        if (isInteractive) await learn($, 'compact', Math.max(0, add))
+        if (await isCounted($)) await learn($, 'compact', Math.max(0, add))
       }
       // a reply sent after this chat's cache expired or was reset paid for a rebuild: its cache write.
       // Reading under half the last prefix while warm: something reset it with no event (effort, tools, cleared images; issue #5)
@@ -282,35 +375,31 @@ export const register: Register = (on, options) => {
     return r
   })
 
-  // A real model switch drops the cache at once: re-price on the new model now.
-  // `resume` only restores the chat's own model, so its cache is untouched.
+  // `resume` only restores the chat's own model, so its cache is untouched; so is it by [1m] on or off (F91).
   on('classic.PostModelSwitch', async ($, e, next) => {
     const prev = await read($, last)
-    if (prev && e.source !== 'resume' && e.from_model !== e.to_model) {
-      await save($, {
-        ...prev,
-        model: e.to_model,
-        prefix: e.context_tokens || prev.prefix,
-        ttlMin: ttlFromUsage(settings.memoryMinutes, {}, prev.ttlMin),
-        window: (await $.session.usage()).context.window || prev.window,
-        resetBy: 'model',
-        warned: false,
-      })
-    }
+    if (prev && e.source !== 'resume' && !isSameModel(e.from_model, e.to_model)) await switchModel($, prev, e.to_model, e.context_tokens || prev.prefix, settings)
     return next(e)
   }).catch(($, e, next) => next(e)) // fail open: never get in Claude Code's way
 
   // /compact replaces the history with a summary: the old cache is useless and
   // the next request writes a much smaller one.
   on('classic.PostCompact', async ($, e, next) => {
-    const prev = await read($, last)
-    if (prev) {
-      // estimated, never read from usage(): it still holds the size before the compact (issue #11)
-      compactSummary = Math.round(e.compact_summary.length / 4)
-      await save($, { ...prev, prefix: compactPrefix(e.compact_summary.length, prev.prefix), out: 0, resetBy: 'compact', warned: false })
-    }
+    if (!e.agent_id) await compacted($, e.compact_summary.length) // a subagent's compaction isn't this chat's
     return next(e)
   }).catch(($, e, next) => next(e)) // fail open: never get in Claude Code's way
+
+  // The same where classic.PostCompact never arrives (issue #14); where it does, this is a no-op.
+  on('session.compact', async ($, e, next) => {
+    const before = await read($, last)
+    const r = await next(e)
+    const now = await read($, last)
+    // `precompute` installs nothing; an agent's compaction isn't this chat's
+    if (r.messages && e.trigger !== 'precompute' && !e.agentId && before && now?.at === before.at && now.resetBy !== 'compact') {
+      await compacted($, r.messages.reduce((n, m) => n + m.text.length, 0)).catch(() => {})
+    }
+    return r
+  })
 
   // Warns (never blocks) when you send into a red chat.
   on('prompt.submit', async ($, e, next) => {
@@ -325,6 +414,7 @@ export const register: Register = (on, options) => {
     // the chat is leaving this process (clear, resume into another, exit): drop the
     // in-memory record so the next chat never shows this one's; the store keeps it
     await update($, last, () => null)
+    compactSummary = undefined // /compact then /clear: the next chat's first request says nothing about it
     await flush($).catch(() => {})
     return next(e)
   })
@@ -343,7 +433,7 @@ export const register: Register = (on, options) => {
   })
 
   // /cmaxx-update: the plugin's only network use, and only when you run it. GETs of this
-  // repo's own files; nothing is sent. A newer version is installed by Claude Code's own
+  // repo's own files and Anthropic's pricing page; nothing is sent. A newer version is installed by Claude Code's own
   // updater where the plugin may run it (the terminal); otherwise the reply says how.
   on('command.run', { command: 'cmaxx-update' }, async $ => {
     const get = async (file: string) => {
@@ -353,6 +443,22 @@ export const register: Register = (on, options) => {
       })
       if (!r.ok) throw new Error(`${file}: HTTP ${r.status}`)
       return JSON.parse(r.text) as unknown
+    }
+    // Anthropic's own page first, so new models are priced even if this repo is never updated again;
+    // unreachable or unreadable, this repo's prices.json (your call 2026-12-22)
+    const getPrices = async () => {
+      try {
+        const r = await $.http.fetch(PRICING_PAGE)
+        if (!r.ok) throw new Error(`HTTP ${r.status}`)
+        // the page has no date: it is today's, and never older than the bundled table (a clock behind UTC)
+        const today = new Date(await $.clock.now()).toISOString().slice(0, 10)
+        const v = validatePrices({ sourceDate: today > PRICES_DATE ? today : PRICES_DATE, prices: pricesFromDocs(r.text) }, PRICES_DATE)
+        if ('error' in v) throw new Error(v.error)
+        return { v, note: '' }
+      } catch (err) {
+        $.ui.log(`cache-maxxing: /cmaxx-update pricing page: ${String(err)}`, { to: 'debug' })
+        return { v: validatePrices(await get('prices.json'), PRICES_DATE), note: " Anthropic's pricing page couldn't be read, so this is the plugin's own list, which may miss new models." }
+      }
     }
     const lines: string[] = []
     // each step reports on its own: a failed price download never hides a finished update
@@ -376,23 +482,24 @@ export const register: Register = (on, options) => {
       lines.push(`Couldn't check for a new version: ${errText(err)}.`)
     }
     try {
-      const v = validatePrices(await get('prices.json'), PRICES_DATE)
+      const { v, note } = await getPrices()
       const before = validatePrices(await $.store.get('prices').catch(() => undefined), PRICES_DATE)
       if ('error' in v) lines.push(`Prices not changed: the downloaded table was refused (${v.error}).`)
       // an older download never replaces newer prices saved earlier (issue #6)
-      else if (!('error' in before) && before.sourceDate > v.sourceDate) lines.push(`Prices: up to date (${before.sourceDate}).`)
+      else if (!('error' in before) && before.sourceDate > v.sourceDate) lines.push(`Prices: up to date (${before.sourceDate}).${note}`)
       else if (v.sourceDate <= PRICES_DATE) {
         // not newer than the prices built into this version: those win, and an older download is dropped
         await $.store.delete('prices').catch(() => {})
         setPriceOverride(null)
-        lines.push(`Prices: up to date (${PRICES_DATE}).`)
+        lines.push(`Prices: up to date (${PRICES_DATE}).${note}`)
       } else {
         const known = 'error' in before || before.sourceDate <= PRICES_DATE ? bundledPrices().prices : before.prices
         const added = Object.keys(v.prices).filter(k => !(k in known))
-        const changed = added.length > 0 || JSON.stringify(v.prices) !== JSON.stringify(known)
-        await $.store.set('prices', v).catch(() => {})
-        setPriceOverride(v.prices)
-        lines.push(changed ? `Prices updated to ${v.sourceDate}${added.length ? `: new ${added.map(k => `claude-${k}`).join(', ')}` : ''}.` : `Prices: up to date (${v.sourceDate}).`)
+        const prices = { ...known, ...v.prices } // a model that left the list keeps its last price
+        const changed = JSON.stringify(prices) !== JSON.stringify(known)
+        await $.store.set('prices', { sourceDate: v.sourceDate, prices }).catch(() => {})
+        setPriceOverride(prices)
+        lines.push(`${changed ? `Prices updated to ${v.sourceDate}${added.length ? `: new ${added.map(k => `claude-${k}`).join(', ')}` : ''}.` : `Prices: up to date (${v.sourceDate}).`}${note}`)
       }
     } catch (err) {
       lines.push(`Prices not checked: ${errText(err)}.`)
@@ -404,6 +511,7 @@ export const register: Register = (on, options) => {
 
   on('command.run', { command: 'cmaxx-stats' }, async $ => {
     await flush($).catch(() => {}) // include the turn in progress
+    await fillLate($)
     const get = (k: string) => $.store.get(k).catch(() => undefined)
     const now = await $.clock.now()
     const chat = addStats(await get(`st:${await $.session.id()}`), {}, now)
@@ -414,7 +522,7 @@ export const register: Register = (on, options) => {
 
   // /cmaxx-handoff: Haiku writes the brief from the chat read locally. Never $.model.fork:
   // it would resend this chat's prefix, the very rebuild a handoff exists to avoid.
-  on('command.run', { command: 'cmaxx-handoff' }, async $ => {
+  on('command.run', { command: 'cmaxx-handoff' }, async ($, e) => {
     try {
       $.ui.toast('cache-maxxing: writing the handoff…')
       const skill = parseSkill(String(await $.fs.read(`${$.plugin.root}/hooks/handoff-skill.md`)))
@@ -457,7 +565,14 @@ export const register: Register = (on, options) => {
       await learn($, 'brief', Math.round(brief.length / 4)).catch(() => {})
       await count($, { handoffs: 1, ...(saved ? { savedTokens: saved.tokens, savedUsd: saved.usd } : {}) }, sessionId).catch(() => {})
       await flush($).catch(() => {}) // the old chat is about to be cleared: keep its handoff now
-      if ((await $.session.surfaces()).includes('desktop')) {
+      const surfaces = await $.session.surfaces()
+      const from = e.origin?.kind
+      if (from === 'bridge' || (surfaces.includes('mobile') && from !== 'composer')) {
+        // run from a phone: the box, clipboard and pop-ups are on the computer, out of sight. The chat
+        // stays, and the command's output carries the line (issue #16)
+        return { text: `${text} To continue, start a new chat and send: ${line}` }
+      }
+      if (surfaces.includes('desktop')) {
         // desktop reuses the tab on /clear, so the old chat drops out of view, and its own
         // composer refuses a fill (live 00:12, F52): there the old chat stays put
         const c = await $.ui.copy({ text: line }).catch(() => ({ isCopied: false }))
@@ -466,7 +581,7 @@ export const register: Register = (on, options) => {
         // the desktop app doesn't draw a system notice row (live 00:31, F53): use the command's output
         return { text }
       } else {
-        pendingSeed = { line, at: await $.clock.now() } // after Haiku: the call itself may take minutes
+        pendingSeed = { line, at: await $.clock.now(), from: sessionId } // after Haiku: the call itself may take minutes
         // /clear is refused from inside this hook (measured), so it starts on a timer just
         // after the command returns; the clear SessionStart above puts the line in the new chat's box
         $.clock.after(0, () => void clearThenSeed($, line))
@@ -486,14 +601,18 @@ export const register: Register = (on, options) => {
     await read($, tick) // subscribe so the bar redraws every second
     const text = rec ? decide(rec, await $.clock.now(), settings).text : WAITING
     const { Box, Button, Text } = $.ui.resolve(e)
-    // text wraps on the left; ✕ stays pinned top-right however many lines it takes.
+    const isVsCode = e.surface === 'vscode'
+    const close = <Button key="close" label="✕" plain dimColor onPress={() => update($, hidden, () => true)} />
+    // text wraps on the left; ✕ stays at the right, level with the first line however many there are.
     // nowrap + minWidth 0: VS Code's webview otherwise wraps the ✕ onto its own line (P2)
+    // VS Code puts a caption above the bar and makes buttons taller than a line: a one-line box and room
+    // for 1.75 lines bring the ✕ to the middle of the whole card (F96)
     return (
-      <Box key="row" flexDirection="row" flexWrap="nowrap" alignItems="flex-start" gap={1}>
+      <Box key="row" flexDirection="row" flexWrap="nowrap" alignItems="flex-start" gap={1} {...(isVsCode ? { minHeight: 1.75 } : {})}>
         <Box key="text" flexGrow={1} flexShrink={1} minWidth={0}>
           <Text>{text}</Text>
         </Box>
-        <Button key="close" label="✕" plain dimColor onPress={() => update($, hidden, () => true)} />
+        {isVsCode ? <Box key="x" height={1} flexShrink={0}>{close}</Box> : close}
       </Box>
     )
   })

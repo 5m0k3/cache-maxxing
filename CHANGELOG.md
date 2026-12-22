@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+
+Thanks to @kmikko (#15, with the patch and its tests), @antlanc7 (#14, with the cause and an admin workaround) and @BindingOx (#16).
+
+### Added
+- Prices for Claude Opus 5.6 and Claude Sonnet 5.6.
+
+### Changed
+- `/cmaxx-update` reads model prices from [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing), so new models are priced even if this plugin is no longer updated. If the page can't be read it falls back to this repository's list and says so. It still runs only when you ask and sends no data.
+- Tested on Claude Code 2.1.326 and later (was 2.1.325).
+- The 🟢 bar suggests a handoff from 250K tokens (was 300K), because Claude Code now compacts most 1M-context chats near 400K by default. A size you set yourself is kept.
+- New README pictures, drawn from the bar's real text; the README's memory-time setting and countdown are described as they work now.
+
+### Fixed
+- `/cmaxx-handoff` lost your last message when Claude Code had put a system reminder in front of it. Empty tool-result rows no longer use up the 120-message limit (#15).
+- `/cmaxx-stats` left out most VS Code and desktop chats, and never learned the size of your new and compacted chats there. Chats from before this fix are read in when you reopen them, if the plugin has no count for them yet and the transcript is at most 4 MiB; the other missing counts can't be recovered.
+- The countdown restarts when a reply starts, not when it ends, so it no longer lags behind on long replies or shows a false "cache expired" pop-up during one.
+- The next message's cost no longer jumps in the middle of a turn after Claude writes a long file.
+- The ✕ sits in the middle of the card in VS Code's new look. One-line bars in VS Code are slightly taller for it.
+- Turning `[1m]` on or off for the same model no longer shows "model changed": it keeps the cache.
+- A subagent's compaction no longer shows as this chat's, and `/compact` followed by `/clear` no longer teaches a wrong size.
+- `/cmaxx-handoff` run from a phone shows the line to send in a new chat, and leaves the current chat open (#16).
+- On Team and Enterprise organizations, where Claude Code keeps some events from plugins, the bar now notices `/compact`, a model switch and a resumed chat, and a handoff's line reaches the new chat's box (#14).
+
 ## [0.5.1] - 2026-11-21
 
 Thanks to @sircoderin (#11) for the report with the transcript figures that pinned it down.

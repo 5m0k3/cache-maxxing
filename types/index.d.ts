@@ -3,7 +3,7 @@
 export type Rec = {
   at: number // ms epoch when the last main-thread request started (the cache refresh)
   prefix: number // tokens the next request re-sends (engine's context_tokens)
-  out: number // last reply's output tokens: written, not read, by the next request
+  out: number // last reply's output tokens: written, not read, by your next message (0 after a tool call: the turn's own next request writes them)
   model: string
   read: number
   write: number

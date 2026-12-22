@@ -15,19 +15,21 @@ const BAR = { plugin: 'cache-maxxing', component: 'AbovePrompt', props: { hasSur
 type Body = Extract<Parameters<typeof test>[1], (...args: never[]) => unknown>
 type On = Parameters<Body>[1]
 type Dollar = Parameters<Body>[0]
-type Usage = { read: number; write: number; out?: number; model?: string; ttl?: 5 | 60 } // ttl: the lifetime the write reports
+type Usage = { read: number; write: number; out?: number; model?: string; ttl?: 5 | 60; tool?: boolean; failed?: boolean } // ttl: the lifetime the write reports; tool: the reply ends in a tool call; failed: no response arrived
 
 // The engine beneath the plugin (one chat, Opus 5.5, 1M window). Every stand-in is
 // registered here, before the test's first call on $, as the kit requires.
-function engine(on: On, opts: { store?: Record<string, unknown>; state?: unknown; streamMs?: number; brokenStore?: boolean; now?: number; contextTokens?: number } = {}) {
+function engine(on: On, opts: { store?: Record<string, unknown>; state?: unknown; streamMs?: number; brokenStore?: boolean; now?: number; contextTokens?: number; live?: { id: string; model: string }; surfaces?: string[] } = {}) {
+  if (opts.surfaces) on('session.surfaces', () => ({ value: opts.surfaces }) as never)
+  const live = opts.live ?? { id: 'chat-1', model: 'claude-opus-5-5' } // a test changes these mid-way: another chat, another model
   const clock = mock.clock(on, { now: opts.now ?? T0 })
   if (opts.brokenStore) for (const k of ['store.get', 'store.set', 'store.delete', 'store.keys'] as const) on(k, () => { throw new Error('store broken') })
   else mock.store(on, opts.store)
   const toasts: string[] = []
   let usage: Usage = { read: 0, write: 0 }
   const steps = { n: 0 } // main-model requests the engine saw
-  on('session.id', () => ({ value: 'chat-1' }))
-  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.id', () => ({ value: live.id }))
+  on('session.model', () => ({ value: live.model }))
   on('session.usage', () => ({ value: { startedAt: T0, context: { window: 1_000_000, ...(opts.contextTokens !== undefined ? { tokens: opts.contextTokens } : {}) } } }) as never)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.end', (_, e) => ({ sessionId: e.sessionId }))
@@ -41,9 +43,11 @@ function engine(on: On, opts: { store?: Record<string, unknown>; state?: unknown
   if (opts.state !== undefined) on('state.get', () => ({ value: { value: opts.state, version: 1 } }))
   on('turn.step', async function* () {
     steps.n++
+    if (usage.failed) return { turnId: 't', index: 0, answer: '', toolUses: [], stopReason: null, usage: null }
+    yield { kind: 'thinking', index: 0, text: 'hm' } as never // the kit refuses a made-up 'engine' chunk, so that they are skipped is untested
     if (opts.streamMs) await clock.advance(opts.streamMs)
     return {
-      turnId: 't', index: 0, answer: '', toolUses: [], stopReason: 'end_turn',
+      turnId: 't', index: 0, answer: '', toolUses: [], stopReason: usage.tool ? 'tool_use' : 'end_turn',
       usage: { input_tokens: 0, output_tokens: usage.out ?? 0, cache_read_input_tokens: usage.read, cache_creation_input_tokens: usage.write, model: usage.model ?? 'claude-opus-5-5',
         ...(usage.ttl ? { ephemeral_5m_input_tokens: usage.ttl === 5 ? usage.write : 0, ephemeral_1h_input_tokens: usage.ttl === 60 ? usage.write : 0 } : {}) },
     }
@@ -53,10 +57,10 @@ function engine(on: On, opts: { store?: Record<string, unknown>; state?: unknown
     toasts,
     commands,
     steps,
-    async reply($: Dollar, u: Usage, agentId?: string) {
+    async reply($: Dollar, u: Usage, agentId?: string, onChunk?: () => Promise<void>) {
       usage = u
       const s = $.turn.step({ turnId: 't', index: 0, model: u.model ?? 'claude-opus-5-5', messageCount: 2, ...(agentId ? { agentId } : {}) })
-      for await (const _ of s) { /* drain */ }
+      for await (const _ of s) await onChunk?.()
     },
   }
 }
@@ -74,6 +78,9 @@ async function bars($: Dollar) {
 async function expectBar($: Dollar, text: string) {
   expect(await bars($)).toEqual(SURFACES.map(() => text))
 }
+
+// VS Code and the desktop app: the engine says "not interactive", as for claude -p, and the surface attaches after the start (F87)
+const startInApp = ($: Dollar) => $.session.start({ cwd: '/', surface: null, isInteractive: false })
 
 async function start($: Dollar, surface: (typeof SURFACES)[number] = 'desktop') {
   await $.session.start({ cwd: '/', surface, isInteractive: true })
@@ -212,16 +219,21 @@ test('vscode: the ✕ sits beside the text, and pressing it hides the bar everyw
   expect((await bars($)).every(t => t?.startsWith('🟢'))).toBe(true)
 })
 
-// VS Code's webview wrapped the ✕ below the text (seen 2026-11-16). The kit can't measure
-// layout, so pin the props that keep it top-right.
-test('vscode: the ✕ row never wraps and the text column can shrink', async ($, on) => {
+// VS Code's webview wrapped the ✕ below the text (seen 2026-11-16) and set it low on the card (2026-12-22).
+// The kit can't measure layout, so pin the props that were measured with VS Code's own CSS (F96).
+test('the ✕ row never wraps, the text can shrink, and only VS Code gets its extra room', async ($, on) => {
   const w = engine(on)
   await start($)
   await w.reply($, { read: 50_000, write: 0 })
-  const ui = await $.ui.mount({ ...BAR, surface: 'vscode' })
-  expect((await ui.find({ type: 'Box', key: 'row' }))?.props).toMatchObject({ flexDirection: 'row', flexWrap: 'nowrap' })
-  expect((await ui.find({ type: 'Box', key: 'text' }))?.props).toMatchObject({ flexShrink: 1, minWidth: 0 })
-  await ui.unmount()
+  for (const surface of SURFACES) {
+    const ui = await $.ui.mount({ ...BAR, surface })
+    const row = (await ui.find({ type: 'Box', key: 'row' }))?.props
+    expect(row).toMatchObject({ flexDirection: 'row', flexWrap: 'nowrap', alignItems: 'flex-start' })
+    expect((row as { minHeight?: number }).minHeight).toBe(surface === 'vscode' ? 1.75 : undefined)
+    expect((await ui.find({ type: 'Box', key: 'text' }))?.props).toMatchObject({ flexShrink: 1, minWidth: 0 })
+    expect((await ui.find({ type: 'Box', key: 'x' }))?.props).toEqual(surface === 'vscode' ? expect.objectContaining({ height: 1, flexShrink: 0 }) : undefined)
+    await ui.unmount()
+  }
 })
 
 test('a closed bar also stops the pop-up', async ($, on) => {
@@ -239,8 +251,8 @@ test('a closed bar also stops the pop-up', async ($, on) => {
 // Everything outside the plugin is a stand-in: the chat, Haiku, the disk, /clear, the box.
 const BRIEF = '## Handoff Confidence\nHigh: all there.\n\n## Last Request from the User\nship it\nStatus: Answered\n\n## Next Steps\n1. Release.'
 
-function handoffEngine(on: On, opts: { reply?: string | null; clearRefusals?: number; fillRefused?: boolean; noticeRefused?: boolean; surface?: (typeof SURFACES)[number] } = {}) {
-  const w = engine(on)
+function handoffEngine(on: On, opts: { reply?: string | null; clearRefusals?: number; fillRefused?: boolean; noticeRefused?: boolean; surface?: (typeof SURFACES)[number]; phone?: boolean; live?: { id: string; model: string } } = {}) {
+  const w = engine(on, { live: opts.live })
   const calls = { model: [] as { model: string; system?: unknown; prompt: unknown; effort?: string; maxTokens?: number }[], writes: [] as { path: string; text: string }[], clears: 0, fills: [] as string[], copies: [] as string[], notices: [] as string[] }
   // the kit has no disk: the skill file's three parts, with real section names
   on('fs.read', (_, e) => {
@@ -252,7 +264,7 @@ function handoffEngine(on: On, opts: { reply?: string | null; clearRefusals?: nu
     { role: 'assistant', text: 'done', toolUses: [{ tool_use_id: 'a', tool: 'Edit', input: { file_path: 'hooks/register.tsx' }, text: 'ok' }] },
   ] }))
   on('session.cwd', () => ({ value: '/Users/x/proj' }))
-  on('session.surfaces', () => ({ value: [opts.surface ?? 'terminal'] }) as never)
+  on('session.surfaces', () => ({ value: [opts.surface ?? 'terminal', ...(opts.phone ? ['mobile'] : [])] }) as never)
   on('session.append', (_, e, next) => {
     const m = (e as unknown as { message: { type: string; content: { text: string }[] } }).message
     if (opts.noticeRefused) return { deny: 'no' } as never
@@ -273,8 +285,8 @@ function handoffEngine(on: On, opts: { reply?: string | null; clearRefusals?: nu
   return { ...w, calls }
 }
 
-async function handoff($: Dollar) {
-  return $.command.run({ command: 'cmaxx-handoff', args: '' } as never)
+async function handoff($: Dollar, origin?: string) {
+  return $.command.run({ command: 'cmaxx-handoff', args: '', ...(origin ? { origin: { kind: origin } } : {}) } as never)
 }
 
 test('handoff: Haiku writes it from the chat read locally; the main model never runs', async ($, on) => {
@@ -462,7 +474,7 @@ test('a broken store never costs the commands, the bar or the pop-up', async ($,
   expect(w.commands).toEqual(['cmaxx', 'cmaxx-handoff', 'cmaxx-update', 'cmaxx-stats'])
   await w.reply($, { read: 290_000, write: 0 })
   await w.clock.advance(MIN)
-  await expectBar($, '🟢 59 min left · next message ≈ $0.06 · 290K / 1M · ✅ Keep going')
+  await expectBar($, '🟢 59 min left · next message ≈ $0.06 · 290K / 1M · 🔄 Try /cmaxx-handoff or a new chat')
   await w.clock.advance(61 * MIN)
   expect(w.toasts.filter(t => t.includes('🔴 cache expired')).length).toBe(1)
 })
@@ -593,7 +605,12 @@ test('stats fill-in: a transcript over 4 MiB is not read; the column says since 
   expect(t).toContain('| Replies | 1 | 1 |')
 })
 
-function updateEngine(on: On, o: { latest?: string; prices?: unknown; processExit?: number; processOut?: string; offline?: boolean; pricesFail?: boolean; store?: Record<string, unknown> } = {}) {
+// Anthropic's pricing page as it stood on 2026-12-22 (header and row shapes; prices as given)
+const pricingPage = (rows: string) => `# Pricing\n\n| Model | Base input tokens | 5m cache writes | 1h cache writes | Cache hits and refreshes | Output tokens |\n| :---- | :---- | :---- | :---- | :---- | :---- |\n${rows}\n\n* **MTok:** Million tokens.\n`
+const OPUS_6_PAGE = pricingPage('| Claude Opus 6 | $5 / MTok | $6.25 / MTok | $10 / MTok | $0.50 / MTok | $25 / MTok |\n| Claude Opus 5.5 | $4 / MTok | $5 / MTok | $8 / MTok | $0.20 / MTok<sup>2</sup> | $20 / MTok |')
+
+// docs: the pricing page; null = not reachable, so the repo's prices.json is used
+function updateEngine(on: On, o: { docs?: string | null; repoGone?: boolean; latest?: string; prices?: unknown; processExit?: number; processOut?: string; offline?: boolean; pricesFail?: boolean; store?: Record<string, unknown> } = {}) {
   const w = engine(on, { store: o.store })
   const calls = { argv: [] as string[][], urls: [] as string[] }
   on('fs.read', (_, e) => {
@@ -603,8 +620,10 @@ function updateEngine(on: On, o: { latest?: string; prices?: unknown; processExi
   on('http.fetch', (_, e) => {
     const url = (e as { url: string }).url
     calls.urls.push(url)
-    if (o.offline || (o.pricesFail && url.endsWith('prices.json'))) throw new Error('ENOTFOUND')
-    const body = url.endsWith('plugin.json') ? { version: o.latest ?? '0.4.0' } : (o.prices ?? { sourceDate: '2026-12-02', prices: { 'opus-5-5': [4, 0.2], 'opus-6': [5, 0.5] } })
+    if (o.offline || (o.pricesFail && !url.endsWith('plugin.json')) || (o.docs === null && url.endsWith('pricing.md'))) throw new Error('ENOTFOUND')
+    if (o.repoGone && url.includes('githubusercontent')) return { value: { status: 404, ok: false, headers: {}, text: '404' } } as never
+    if (url.endsWith('pricing.md')) return { value: { status: 200, ok: true, headers: {}, text: o.docs ?? OPUS_6_PAGE } } as never
+    const body = url.endsWith('plugin.json') ? { version: o.latest ?? '0.4.0' } : (o.prices ?? { sourceDate: '2027-01-02', prices: { 'opus-5-5': [4, 0.2], 'opus-6': [5, 0.5] } })
     return { value: { status: 200, ok: true, headers: {}, text: JSON.stringify(body) } } as never
   })
   on('process.run', (_, e) => {
@@ -617,16 +636,19 @@ function updateEngine(on: On, o: { latest?: string; prices?: unknown; processExi
 }
 const runUpdate = async ($: Dollar) => String((await $.command.run({ command: 'cmaxx-update', args: '' } as never)).text)
 
-test('update, same version: only this repo\'s files are read, and a new model is priced at once', async ($, on) => {
+test('update, same version: only this repo and the pricing page are read, and a new model is priced at once', async ($, on) => {
   const u = updateEngine(on)
   await start($)
   const t = await runUpdate($)
-  expect(t).toBe('cache-maxxing 0.4.0 is the latest version. Prices updated to 2026-12-02: new claude-opus-6.')
+  expect(t).toBe('cache-maxxing 0.4.0 is the latest version. Prices updated to 2027-01-15: new claude-opus-6.')
   expect(u.calls.argv).toEqual([])
-  expect(u.calls.urls.every(x => x.startsWith('https://raw.githubusercontent.com/5m0k3/cache-maxxing/main/'))).toBe(true)
+  expect(u.calls.urls).toEqual([
+    'https://raw.githubusercontent.com/5m0k3/cache-maxxing/main/.claude-plugin/plugin.json',
+    'https://platform.claude.com/docs/en/about-claude/pricing.md',
+  ])
   await u.reply($, { read: 50_000, write: 0, model: 'claude-opus-6' })
   await expectBar($, '🟢 60 min left · next message ≈ $0.03 · 50K / 1M · ✅ Keep going')
-  expect(await runUpdate($)).toContain('Prices: up to date (2026-12-02).')
+  expect(await runUpdate($)).toContain('Prices: up to date (2027-01-15).')
 })
 
 test('update, newer version: Claude Code\'s updater runs where it may; elsewhere the reply says how', async ($, on) => {
@@ -642,7 +664,7 @@ test('update, newer version but the updater is refused: manual steps, and prices
   const t = await runUpdate($)
   expect(t).toContain('Version 0.5.0 is out (you have 0.4.0). To update:')
   expect(t).toContain('Enable auto-update')
-  expect(t).toContain('Prices updated to 2026-12-02')
+  expect(t).toContain('Prices updated to 2027-01-15')
 })
 
 test('update: offline or a bad table changes nothing', async ($, on) => {
@@ -652,7 +674,7 @@ test('update: offline or a bad table changes nothing', async ($, on) => {
 })
 
 test('update: a refused price table leaves the prices as they were', async ($, on) => {
-  const u = updateEngine(on, { prices: { sourceDate: '2026-12-02', prices: { 'opus-5-5': [4, 9] } } })
+  const u = updateEngine(on, { docs: null, prices: { sourceDate: '2027-01-02', prices: { 'opus-5-5': [4, 9] } } })
   await start($)
   expect(await runUpdate($)).toContain('Prices not changed: the downloaded table was refused (bad price for opus-5-5).')
   await u.reply($, { read: 50_000, write: 0 })
@@ -660,7 +682,7 @@ test('update: a refused price table leaves the prices as they were', async ($, o
 })
 
 test('prices saved by an earlier /cmaxx-update are used after a restart', async ($, on) => {
-  const w = engine(on, { store: { prices: { sourceDate: '2026-12-02', prices: { 'opus-6': [5, 0.5] } } } })
+  const w = engine(on, { store: { prices: { sourceDate: '2027-01-02', prices: { 'opus-6': [5, 0.5] } } } })
   await start($)
   await w.reply($, { read: 50_000, write: 0, model: 'claude-opus-6' })
   await expectBar($, '🟢 60 min left · next message ≈ $0.03 · 50K / 1M · ✅ Keep going')
@@ -718,7 +740,7 @@ test('update: a failed price download never hides a finished update', async ($, 
 
 test('a downloaded table dated like the built-in one never overrides it', async ($, on) => {
   const same = { sourceDate: PRICES_DATE, prices: { 'opus-5-5': [9, 0.9] } }
-  const u = updateEngine(on, { store: { prices: same }, prices: same })
+  const u = updateEngine(on, { docs: null, store: { prices: same }, prices: same })
   await start($)
   await u.reply($, { read: 50_000, write: 0 })
   await expectBar($, '🟢 60 min left · next message ≈ $0.01 · 50K / 1M · ✅ Keep going') // bundled $4/$0.20, not $9
@@ -836,10 +858,10 @@ test('stats: a warm reply that read under half the chat paid for a rebuild with 
 })
 
 test('update: an older download never replaces newer prices saved earlier (issue #6)', async ($, on) => {
-  const newer = { sourceDate: '2026-12-05', prices: { 'opus-5-5': [4, 0.2], 'opus-6': [8, 0.8] } } // the download says [5, 0.5]
-  const u = updateEngine(on, { store: { prices: newer } }) // the download is dated 2026-12-02
+  const newer = { sourceDate: '2027-01-05', prices: { 'opus-5-5': [4, 0.2], 'opus-6': [8, 0.8] } } // the download says [5, 0.5]
+  const u = updateEngine(on, { docs: null, store: { prices: newer } }) // the download is dated 2027-01-02
   await start($)
-  expect(await runUpdate($)).toContain('Prices: up to date (2026-12-05).')
+  expect(await runUpdate($)).toContain('Prices: up to date (2027-01-05).')
   await u.reply($, { read: 50_000, write: 0, model: 'claude-opus-6' })
   await expectBar($, '🟢 60 min left · next message ≈ $0.04 · 50K / 1M · ✅ Keep going')
 })
@@ -850,4 +872,276 @@ test('update: when Claude Code says it is already at the latest, the reply never
   const t = await runUpdate($)
   expect(t.includes('Updated')).toBe(false)
   expect(t).toContain('claude plugin marketplace update cache-maxxing')
+})
+
+// --- 0.6.0: the pricing page, phones, Team and Enterprise organizations ------------------
+const NOTE = " Anthropic's pricing page couldn't be read, so this is the plugin's own list, which may miss new models."
+
+test('update: pricing page unreachable or redesigned → this repo\'s list, and the reply says so', async ($, on) => {
+  const u = updateEngine(on, { docs: '<!DOCTYPE html><h1>Pricing</h1>' })
+  await start($)
+  expect(await runUpdate($)).toBe(`cache-maxxing 0.4.0 is the latest version. Prices updated to 2027-01-02: new claude-opus-6.${NOTE}`)
+  await u.reply($, { read: 50_000, write: 0, model: 'claude-opus-6' })
+  await expectBar($, '🟢 60 min left · next message ≈ $0.03 · 50K / 1M · ✅ Keep going')
+})
+
+test('update: this repo gone for good → the pricing page still prices a new model', async ($, on) => {
+  const u = updateEngine(on, { repoGone: true })
+  await start($)
+  expect(await runUpdate($)).toBe("Couldn't check for a new version: .claude-plugin/plugin.json: HTTP 404. Prices updated to 2027-01-15: new claude-opus-6.")
+  await u.reply($, { read: 50_000, write: 0, model: 'claude-opus-6' })
+  await expectBar($, '🟢 60 min left · next message ≈ $0.03 · 50K / 1M · ✅ Keep going')
+})
+
+test('update: a model that left the pricing page keeps the price saved earlier', async ($, on) => {
+  const u = updateEngine(on, { store: { prices: { sourceDate: '2027-01-05', prices: { 'sonnet-6': [2, 0.4] } } } })
+  await start($)
+  await runUpdate($)
+  await u.reply($, { read: 50_000, write: 0, model: 'claude-sonnet-6' })
+  expect((await bars($))[0]).toContain('next message ≈ $0.02')
+})
+
+test('handoff from a phone: the output carries the line; nothing is cleared, filled or copied on the computer (issue #16)', async ($, on) => {
+  const h = handoffEngine(on) // through the bridge, whether or not the phone is listed as a surface
+  await start($, 'terminal')
+  const r = await handoff($, 'bridge')
+  await settle(h)
+  expect(r.text).toMatch(/ To continue, start a new chat and send: Read \.claude\/handoffs\/.+-chat-1\.md and continue from where we left off\.$/)
+  expect([h.calls.clears, h.calls.fills.length, h.calls.copies.length]).toEqual([0, 0, 0])
+})
+
+test('handoff typed at the terminal while a phone is attached still clears and fills the box', async ($, on) => {
+  const h = handoffEngine(on, { phone: true })
+  await start($, 'terminal')
+  await handoff($, 'composer')
+  await h.clock.advance(1)
+  await w8()
+  expect(h.calls.clears).toBe(1)
+})
+
+// Issue #14: what a Team or Enterprise organization's built-in plugin does to every classic.* event.
+const ORG = { plugins: [{ name: 'org-default', tier: 'prepend' as const, register: ((on: never) => {
+  (on as (n: string, h: unknown) => void)('classic.*', (_: unknown, e: unknown, next: { to: (e: unknown, tier: string) => unknown }) => next.to(e, 'append'))
+}) as never }] }
+
+// A chat Claude Code opens without the plugin hearing about it: its id, model and transcript, as $ reads them.
+function orgEngine(on: On, o: { id?: string; transcript?: string; size?: number; store?: Record<string, unknown>; now?: number } = {}) {
+  const live = { id: o.id ?? 'chat-1', model: 'claude-opus-5-5', transcript: o.transcript, fills: [] as string[] }
+  on('session.info', () => ({ value: { transcriptPath: `/t/${live.id}.jsonl` } }) as never)
+  on('session.compact', () => ({ messages: [{ role: 'user', text: 'x'.repeat(40_000), toolUses: [] }] }) as never)
+  on('fs.stat', () => { if (live.transcript === undefined) throw new Error('ENOENT'); return { value: { kind: 'file', size: o.size ?? 1_000 } } as never })
+  on('fs.read', () => ({ value: live.transcript ?? '' }) as never)
+  return { ...engine(on, { store: o.store, now: o.now, live }), live }
+}
+const tick2 = async (w: { clock: { advance: (ms: number) => Promise<unknown> } }) => { await w.clock.advance(1_000); await w8(); await w.clock.advance(1_000); await w8() }
+const compact = ($: Dollar, more: object = {}) => $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'hi', toolUses: [] }], ...more } as never) // the kit refuses an empty list
+const COMPACTED = '🟠 cache reset (chat compacted) · next message ≈ $0.24 (40× more) · 30K / 1M · Small chat, fine to keep going'
+
+test('org: /compact resets the bar at once, with the same text as anywhere else (issue #14)', ORG, async ($, on) => {
+  const w = orgEngine(on)
+  await start($)
+  await w.reply($, { read: 228_000, write: 0 })
+  await compact($)
+  await expectBar($, COMPACTED)
+})
+
+test('org: a precomputed or a subagent\'s compaction leaves the bar alone', ORG, async ($, on) => {
+  const w = orgEngine(on)
+  await start($)
+  await w.reply($, { read: 228_000, write: 0 })
+  await compact($, { trigger: 'precompute' })
+  await compact($, { agentId: 'a1' })
+  expect((await bars($))[0]).toMatch(/^🟢 60 min left .* 228K \/ 1M/)
+})
+
+test('org: a model switch re-prices within a second (issue #14)', ORG, async ($, on) => {
+  const w = orgEngine(on)
+  await start($)
+  await w.reply($, { read: 290_000, write: 0 })
+  await tick2(w)
+  expect((await bars($))[0]).toMatch(/^🟢/)
+  w.live.model = 'claude-sonnet-5-6[1m]'
+  await w.clock.advance(1_000)
+  await w8()
+  expect((await bars($))[0]).toMatch(/^🔴 cache reset \(model changed\) · next message ≈ \$1\.16 \(40× more\) · 290K \/ 1M/)
+})
+
+test('a reply from another model than the chat\'s (a fallback) is not a model switch', async ($, on) => {
+  const w = orgEngine(on)
+  await start($)
+  await tick2(w)
+  await w.reply($, { read: 290_000, write: 0, model: 'claude-opus-4-8' })
+  await tick2(w)
+  expect((await bars($))[0]).toMatch(/^🟢/)
+  w.live.model = 'claude-opus-5-5[1m]' // the same model, spelled with its window
+  await w.reply($, { read: 290_000, write: 0 })
+  await tick2(w)
+  expect((await bars($))[0]).toMatch(/^🟢/)
+})
+
+test('org: a resumed chat the plugin never saw shows its bar and its history (issue #14)', ORG, async ($, on) => {
+  const w = orgEngine(on, { transcript: TRANSCRIPT, now: Date.parse('2026-11-17T12:10:00Z') })
+  await start($)
+  await expectBar($, WAITING)
+  await tick2(w)
+  await expectBar($, '🟢 50 min left · next message ≈ $0.05 · 228K / 1M · ✅ Keep going')
+  expect(await stats($)).toContain('| Cold rebuilds paid | 1 (228K tokens, $1.82) | 1 (228K tokens, $1.82) |')
+})
+
+test('org: a transcript over 4 MiB is not read; the bar waits for the first reply', ORG, async ($, on) => {
+  const w = orgEngine(on, { transcript: TRANSCRIPT, size: 5 * 1024 * 1024 })
+  await start($)
+  await tick2(w)
+  await expectBar($, WAITING)
+})
+
+test('org: after a handoff\'s /clear the fresh chat gets the line in its box, the old one never (issue #14)', ORG, async ($, on) => {
+  const live = { id: 'chat-1', model: 'claude-opus-5-5' }
+  const h = handoffEngine(on, { live })
+  await start($, 'terminal')
+  await handoff($)
+  await tick2(h)
+  expect(h.calls.clears).toBe(1)
+  expect(h.calls.fills).toEqual([])
+  live.id = 'chat-2'
+  await tick2(h)
+  expect(h.calls.fills.length).toBe(1)
+  expect(h.calls.fills[0]).toMatch(/^Read \.claude\/handoffs\/.+-chat-1\.md and continue from where we left off\.$/)
+  await tick2(h)
+  expect(h.calls.fills.length).toBe(1)
+})
+
+test('where classic events arrive, the fallback changes nothing: one compact, one size', async ($, on) => {
+  const w = orgEngine(on)
+  await start($)
+  await w.reply($, { read: 228_000, write: 0 })
+  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never)
+  await compact($)
+  await expectBar($, COMPACTED)
+})
+
+// --- found from the screenshots of 2026-12-22 (F84-F91) ---------------------------
+test('the clock restarts when a reply starts arriving, not when it ends (F84)', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  await w.reply($, { read: 198_000, write: 1_000 })
+  await w.clock.advance(10 * MIN)
+  let during = ''
+  await w.reply($, { read: 199_000, write: 0 }, undefined, async () => { during = String((await bars($))[0]) })
+  expect(during).toContain('🟢 60 min left')
+})
+
+test('a reply that starts in time and runs past the expiry gives no pop-up (F84)', async ($, on) => {
+  const w = engine(on, { streamMs: 4 * MIN })
+  await start($)
+  await w.reply($, { read: 290_000, write: 0 }) // took 4 minutes: 56 left
+  await w.clock.advance(54 * MIN)
+  await w.reply($, { read: 290_000, write: 0 })
+  expect(w.toasts.filter(t => t.includes('cache expired'))).toEqual([])
+})
+
+test('an expired chat turns green once the reply starts, and the rebuild is still counted', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  await w.reply($, { read: 0, write: 228_000 })
+  await w.clock.advance(70 * MIN)
+  let during = ''
+  await w.reply($, { read: 0, write: 228_000 }, undefined, async () => { during = String((await bars($))[0]) })
+  expect(during).toContain('🟢 60 min left')
+  expect(await stats($)).toContain('| Cold rebuilds paid | 1 (228K tokens, $1.82) |')
+  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never)
+  await w.reply($, { read: 0, write: 30_000 }, undefined, async () => { during = String((await bars($))[0]) })
+  expect(during).toContain('🟢 60 min left') // no "cache reset" once the new cache is being written
+})
+
+test('stats: an expired chat that still reads a big shared prefix paid for a rebuild', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  await w.reply($, { read: 0, write: 94_000 })
+  await w.clock.advance(70 * MIN)
+  await w.reply($, { read: 52_000, write: 42_000 }) // over half read (issue #3's figures): only the time says it had expired
+  expect(await stats($)).toContain('| Cold rebuilds paid | 1 (42K tokens, $0.34) |')
+})
+
+test('a request that gets no response leaves the clock alone; a subagent\'s never moves it', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  await w.reply($, { read: 50_000, write: 0 })
+  await w.clock.advance(30 * MIN)
+  await w.reply($, { read: 0, write: 0, failed: true })
+  await w.reply($, { read: 900_000, write: 0 }, 'agent-7', async () => expect((await bars($))[0]).toContain('🟢 30 min left'))
+  await expectBar($, '🟢 30 min left · next message ≈ $0.01 · 50K / 1M · ✅ Keep going')
+})
+
+test('a long file written mid-turn is not priced into your next message; a long last reply is (F85)', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  await w.reply($, { read: 229_550, write: 1_333, out: 17_541, tool: true })
+  await expectBar($, '🟢 60 min left · next message ≈ $0.05 · 248K / 1M · ✅ Keep going')
+  await w.reply($, { read: 229_550, write: 1_333, out: 17_541 })
+  await expectBar($, '🟢 60 min left · next message ≈ $0.19 · 248K / 1M · ✅ Keep going')
+})
+
+test('stats: a VS Code or desktop chat is counted, and its new-chat size learned (F87)', async ($, on) => {
+  const w = engine(on, { surfaces: ['vscode'], store: { fresh: [30_000, 30_000] } })
+  await startInApp($)
+  await $.classic.SessionStart({ source: 'startup', session_id: 'chat-1', model: 'claude-opus-5-5' } as never)
+  await w.reply($, { read: 0, write: 30_000 })
+  await w.reply($, { read: 290_000, write: 0 })
+  expect(await stats($)).toContain('| Replies | 2 | 2 |')
+  await w.clock.advance(61 * MIN)
+  expect((await bars($))[0]).toContain('to save 211K tokens') // 290K - 45K Haiku - (30K learned + 4K brief)
+})
+
+test('stats: a chat resumed before its app is attached is read in once, at its next reply (F87)', async ($, on) => {
+  const surfaces: string[] = []
+  const w = engine(on, { surfaces })
+  const reads = onDisk(on, 1_000)
+  await startInApp($)
+  await resume($)
+  expect(reads.n).toBe(0) // nobody there yet: it could be claude -p
+  surfaces.push('desktop')
+  await w.reply($, { read: 228_000, write: 0 }, undefined, async () => expect(reads.n).toBe(1)) // read before the request: its reply can't be counted twice
+  await w.reply($, { read: 228_000, write: 0 })
+  expect(reads.n).toBe(1)
+  expect(await stats($)).toContain('| Replies | 4 | 4 |') // 2 from the transcript, 2 live
+})
+
+test('stats: a chat claude -p resumes is neither read nor counted', async ($, on) => {
+  const w = engine(on, { surfaces: [] })
+  const reads = onDisk(on, 1_000)
+  await resume($) // seen before session.start says who is there
+  await startInApp($)
+  await w.reply($, { read: 228_000, write: 0 })
+  expect(reads.n).toBe(0)
+  expect(await stats($)).toContain('| Replies | 0 | 0 |')
+})
+
+test('a subagent\'s compaction leaves the main bar alone (F88)', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  await w.reply($, { read: 228_000, write: 0 })
+  await $.classic.PostCompact({ trigger: 'auto', agent_id: 'agent-7', compact_summary: 'x'.repeat(40_000) } as never)
+  await expectBar($, '🟢 60 min left · next message ≈ $0.05 · 228K / 1M · ✅ Keep going')
+})
+
+test('/compact then /clear: the fresh chat teaches nothing about compact sizes (F88)', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  await w.reply($, { read: 228_000, write: 0 })
+  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never)
+  await $.session.end({ reason: 'clear', sessionId: 'chat-1', resume: {} } as never)
+  await $.classic.SessionStart({ source: 'clear', session_id: 'chat-2', model: 'claude-opus-5-5' } as never)
+  await w.reply($, { read: 0, write: 12_000 })
+  await w.reply($, { read: 228_000, write: 0 })
+  await $.classic.PostCompact({ trigger: 'manual', compact_summary: 'x'.repeat(40_000) } as never)
+  expect((await bars($))[0]).toContain(' · 30K / 1M · ')
+})
+
+test('switching to the [1m] spelling of the same model keeps the cache (F91)', async ($, on) => {
+  const w = engine(on)
+  await start($)
+  await w.reply($, { read: 228_000, write: 0 })
+  await $.classic.PostModelSwitch({ requested_model: null, context_tokens: 228_000, prompt_cache_warm: true, cache_ttl: '1h', estimated_cache_write_usd: 1, pricing: 'catalog', source: 'command', from_model: 'claude-opus-5-5', to_model: 'claude-opus-5-5[1m]' } as never)
+  await expectBar($, '🟢 60 min left · next message ≈ $0.05 · 228K / 1M · ✅ Keep going')
 })

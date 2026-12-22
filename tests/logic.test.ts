@@ -3,7 +3,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import type { Rec } from '../types'
-import { DEFAULTS, HAIKU_ESTIMATE, PRICES_DATE, addStats, clock, costs, decide, emptyStats, fromSessionStart, handoffSaving, haikuUsd, money, newerVersion, priceOf, compactPrefix, haikuEstimate, sendWarning, setLearned, setPriceOverride, statsFromTranscript, statsText, isDevCopy, isNewModel, sumStats, tokens, ttlFor, ttlFromUsage, validatePrices } from '../hooks/logic'
+import { DEFAULTS, HAIKU_ESTIMATE, PRICES_DATE, addStats, clock, costs, decide, emptyStats, fromSessionStart, handoffSaving, haikuUsd, money, newerVersion, priceOf, compactPrefix, haikuEstimate, sendWarning, setLearned, setPriceOverride, statsFromTranscript, statsText, isDevCopy, isNewModel, isSameModel, lastReply, pricesFromDocs, sumStats, tokens, ttlFor, ttlFromUsage, validatePrices } from '../hooks/logic'
 import { savingsLine } from '../hooks/handoff'
 
 const MIN = 60_000
@@ -42,7 +42,7 @@ test('prices: exact version match, platform prefixes, dates, 1m, fast', async ()
   expect(priceOf('claude-opus-4-5-20251101', 1)!.input).toBe(5)
   expect(priceOf('claude-opus-5-5-fast', 1)!.input).toBe(8)
   expect(priceOf('claude-fable-5-1', 1)!.read).toBe(0.25) // review finding: was $1
-  expect(priceOf('claude-opus-5-6', 1)).toBe(null) // unknown newer model is not Opus 5's price
+  expect(priceOf('claude-opus-5-7', 1)).toBe(null) // unknown newer model is not Opus 5's price
   expect(priceOf('claude-fable-5-3', 1)).toBe(null)
   expect(priceOf('claude-haiku-5-5', 150_000)!.input).toBe(0.5)
   expect(priceOf('gpt-x', 1)).toBe(null)
@@ -67,6 +67,8 @@ test('green, keep going', async () => {
 })
 
 test('green, long chat', async () => {
+  expect(decide(rec({ prefix: 249_999 }), 10 * MIN, DEFAULTS).text).toContain('✅ Keep going')
+  expect(decide(rec({ prefix: 250_000 }), 10 * MIN, DEFAULTS).text).toContain('🔄 Try /cmaxx-handoff or a new chat')
   expect(decide(rec({ prefix: 320_000 }), 10 * MIN, DEFAULTS).text).toBe('🟢 50 min left · next message ≈ $0.06 · 320K / 1M · 🔄 Try /cmaxx-handoff or a new chat')
 })
 
@@ -366,4 +368,56 @@ test('All chats: every chat summed with the retired ones; a chat with no reply o
   const all = sumStats([a, empty, back], { ...emptyStats(now), replies: 5, chats: 2 }, now)
   expect(all.replies).toBe(9)
   expect(all.chats).toBe(3)
+})
+
+// Header and rows copied from the page on 2026-12-22, with one row of the batch table that follows them.
+const PAGE = `Intro.
+
+| Model | Base input tokens | 5m cache writes | 1h cache writes | Cache hits and refreshes | Output tokens |
+| :---- | :---- | :---- | :---- | :---- | :---- |
+| Claude Mythos 5.2 ([limited availability](https://support.claude.com/articles/14604842)) | $8 / MTok | $10 / MTok | $16 / MTok | $0.20 / MTok<sup>1</sup> | $40 / MTok |
+| Claude Opus 5.6 | $4 / MTok | $5 / MTok | $8 / MTok | $0.20 / MTok<sup>2</sup> | $20 / MTok |
+| Claude Opus 5 | $5 / MTok | $6.25 / MTok | $10 / MTok | $0.50 / MTok | $25 / MTok |
+| Claude Sonnet 5 | $2 / MTok<sup>3</sup> | $2.50 / MTok | $4 / MTok | $0.20 / MTok | $10 / MTok<sup>3</sup> |
+| Claude Haiku 5.5 (for prompts up to 100,000 tokens) | $0.10 / MTok | $0.125 / MTok | $0.20 / MTok | $0.01 / MTok | $0.50 / MTok |
+| Claude Haiku 5.5 (for prompts over 100,000 tokens) | $0.50 / MTok | $0.625 / MTok | $1 / MTok | $0.05 / MTok | $2.50 / MTok |
+
+| Model | Batch input | Batch output |
+| :---- | :---- | :---- |
+| Claude Opus 5.7 | $2 / MTok | $10 / MTok |
+`
+
+test('pricing page: input and cache-hit prices by column name, the first band, only the first table', async () => {
+  const want = { 'mythos-5-2': [8, 0.2], 'opus-5-6': [4, 0.2], 'opus-5': [5, 0.5], 'sonnet-5': [2, 0.2], 'haiku-5-5': [0.1, 0.01] }
+  expect(pricesFromDocs(PAGE)).toEqual(want as never)
+  const swapped = PAGE.split('\n').map(l => { const c = l.split('|'); if (c.length === 8) [c[2], c[5]] = [c[5]!, c[2]!]; return c.join('|') }).join('\n')
+  expect(pricesFromDocs(swapped)).toEqual(want as never)
+})
+
+test('pricing page: a changed page is refused, never guessed at', async () => {
+  const check = (md: string) => 'error' in validatePrices({ sourceDate: PRICES_DATE, prices: pricesFromDocs(md) }, PRICES_DATE)
+  expect(check(PAGE)).toBe(false)
+  for (const bad of ['', '<html><table><tr><td>Claude Opus 5.6</td></tr></table></html>', PAGE.replace('Cache hits and refreshes', 'Cached'), PAGE.replaceAll('/ MTok', 'per million'), PAGE.replaceAll('$', '€')]) expect(check(bad)).toBe(true)
+})
+
+test('Opus 5.6 and Sonnet 5.6 are priced out of the box', async () => {
+  expect(decide(rec({ model: 'claude-opus-5-6' }), 70 * MIN, DEFAULTS).text).toContain('next message ≈ $1.82 (40× more)')
+  expect(decide(rec({ model: 'claude-sonnet-5-6' }), 70 * MIN, DEFAULTS).text).toContain('next message ≈ $0.91 (40× more)')
+})
+
+test('the same model in another spelling is no switch; an unreadable id never counts as one', async () => {
+  expect(isSameModel('claude-opus-5-6', 'us.anthropic.claude-opus-5-6[1m]')).toBe(true)
+  expect(isSameModel('claude-opus-5-6', 'claude-opus-5-5')).toBe(false)
+  expect(isSameModel('claude-opus-5-6', 'my-gateway-model')).toBe(true)
+})
+
+test('last reply from a transcript: size, time and lifetime; subagents skipped; none after a compact (issue #14)', async () => {
+  const row = (o: object, usage: object = {}) => JSON.stringify({ type: 'assistant', timestamp: '2026-12-22T10:00:00Z', message: { id: 'a', model: 'claude-opus-5-6', usage: { input_tokens: 5, cache_read_input_tokens: 100_000, cache_creation_input_tokens: 2_000, output_tokens: 300, ...usage } }, ...o })
+  const main = row({}, { cache_creation: { ephemeral_5m_input_tokens: 2_000, ephemeral_1h_input_tokens: 0 } })
+  const side = row({ isSidechain: true, timestamp: '2026-12-22T11:00:00Z' })
+  expect(lastReply([main, side, '{"cut'].join('\n'), DEFAULTS)).toMatchObject({ at: Date.parse('2026-12-22T10:00:00Z'), prefix: 102_305, out: 300, model: 'claude-opus-5-6', ttlMin: 5, isEstimate: true })
+  const boundary = JSON.stringify({ type: 'system', subtype: 'compact_boundary' })
+  expect(lastReply([main, boundary].join('\n'), DEFAULTS)).toBe(null)
+  expect(lastReply([boundary, main].join('\n'), DEFAULTS)?.prefix).toBe(102_305)
+  expect(lastReply('', DEFAULTS)).toBe(null)
 })

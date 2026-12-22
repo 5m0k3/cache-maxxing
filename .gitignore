@@ -5,3 +5,6 @@ node_modules/
 .claude-plugin/types/
 tsconfig.json
 CLAUDE.md
+# maintainer only: releasing, and drawing the README's pictures
+scripts/release.sh
+scripts/screenshots.ts

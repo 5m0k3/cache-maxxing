@@ -14,7 +14,7 @@ const MAX_TOOL_INPUT = 300
 const MAX_LAST_MESSAGE = 4_000 // a pasted log must not flood Haiku's prompt or the saved file
 
 // Harness messages that arrive as user rows but are never the user's own words.
-const META_PREFIXES = ['Stop hook feedback', '<system-reminder>', '<command-name>', '<local-command', '<task-notification>']
+const META_PREFIXES = ['Stop hook feedback', '<system-reminder>', '<command-name>', '<local-command', '<task-notification>', '<side-sessions-event', '<cross-session-message', '<create-pr-command']
 // Whole rows only: "[Image #1] stop, review this" and a message quoting a handoff path are the user's (issue #2).
 const META_ROWS = [/^(?:\[Image[^\]]*\]\s*)+$/, /^Read \.claude\/handoffs\/\S+\.md and continue from where we left off\.$/]
 // The two sections a new chat can't do without: a reply holding only "Handoff Confidence" is no brief (issue #1).
@@ -39,10 +39,13 @@ export function parseSkill(md: string): Skill {
   return { brief: part('Final brief'), closing: part('Closing line'), nextChat: part('Next-chat instructions') }
 }
 
+// The app can put its own reminder in the same row, ahead of what the user typed (issue #15).
+const LEADING_REMINDERS = /^(?:\s*<system-reminder>[\s\S]*?<\/system-reminder>)+/
+
 /** The user's own words, or undefined for a harness signal or a tool-result-only row. */
 export function userText(m: SessionMessage): string | undefined {
   if (m.role !== 'user') return undefined
-  const raw = m.text.trim()
+  const raw = m.text.replace(LEADING_REMINDERS, '').trim()
   return raw && !META_PREFIXES.some(p => raw.startsWith(p)) && !META_ROWS.some(r => r.test(raw)) ? raw : undefined
 }
 
@@ -79,9 +82,11 @@ export function fenced(text: string): string {
 
 /** The conversation as Haiku reads it; harness rows are labelled so they aren't taken for the user. */
 export function renderTranscript(messages: readonly SessionMessage[]): string {
-  const lines = messages.slice(-MAX_MESSAGES).map(m => {
+  // a tool-result row has neither text nor calls: left out, or it takes a real message's place in the limit
+  const lines = messages.filter(m => m.text.trim() || m.toolUses.length).slice(-MAX_MESSAGES).map(m => {
+    const said = userText(m) ?? m.text
     const role = m.role === 'user' && m.text.trim() && !userText(m) ? 'system signal (not the user)' : m.role
-    const text = m.text.length > MAX_MSG_CHARS ? `${m.text.slice(0, MAX_MSG_CHARS)} [truncated]` : m.text
+    const text = said.length > MAX_MSG_CHARS ? `${said.slice(0, MAX_MSG_CHARS)} [truncated]` : said
     const tools = m.toolUses.map(t => `  [tool ${t.tool}${t.isError ? ' ERROR' : ''}] ${JSON.stringify(t.input).slice(0, MAX_TOOL_INPUT)}`)
     return [`### ${role}`, text && fenced(text), ...tools].filter(Boolean).join('\n')
   })

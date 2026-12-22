@@ -6,7 +6,7 @@
 
 **See when Claude's prompt cache expires, and what your next message will cost, before you send it.**
 
-[![version](https://img.shields.io/badge/version-0.5.1-blue)](CHANGELOG.md)
+[![version](https://img.shields.io/badge/version-0.6.0-blue)](CHANGELOG.md)
 [![license: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Claude Code plugin](https://img.shields.io/badge/Claude%20Code-plugin-orange)](https://code.claude.com/docs/en/discover-plugins)
 
@@ -28,28 +28,28 @@ Claude keeps your chat "warm" only for a while so follow-up messages barely dent
 
 | | |
 |---|---|
-| <img src="assets/screenshots/desktop_green.png" alt="Green bar: cache active, next message cheap" width="420"> | <img src="assets/screenshots/vscode_yellow.png" alt="Yellow bar: cache ending soon" width="420"> |
+| <img src="assets/screenshots/desktop_green.png" alt="Desktop app, green bar: 48 min left, next message about $0.01, 50K of 1M used, keep going" width="420"> | <img src="assets/screenshots/vscode_yellow.png" alt="VS Code, yellow bar: 12:30 min left, next message about $0.05, later about $1.82 (40 times more), reply soon or try /cmaxx-handoff" width="420"> |
 | **🟢 Cache active.** Messages are cheap right now. | **🟡 Ending soon.** The cheap moment to reply. |
-| <img src="assets/screenshots/desktop_red.png" alt="Red bar: cache expired, with what a handoff saves" width="420"> | <img src="assets/screenshots/cli_orange.png" alt="Orange bar: cache expired, but the rebuild is cheap" width="420"> |
+| <img src="assets/screenshots/desktop_red.png" alt="Desktop app, red bar: cache expired, next message about $2.32 (40 times more), try /cmaxx-handoff to save 232K tokens or $2.21" width="420"> | <img src="assets/screenshots/cli_orange.png" alt="Terminal, orange bar: cache expired, next message about $0.31 (40 times more), small chat, fine to keep going" width="420"> |
 | **🔴 Expired.** What a rebuild costs, and what a handoff saves. | **🟠 Expired.** But the rebuild cost is low. |
 
 ## Features
 
 | | |
 |---|---|
-| ⏱️ **Live countdown** | Minutes left on the cache, ticking every second; it survives restarts, sleep and switching chats. |
+| ⏱️ **Live countdown** | Minutes left on the cache, down to the second once it turns 🟡. It restarts as soon as a reply starts, and survives restarts, sleep and switching chats. |
 | 💲 **Next-message cost** | In dollars (API prices) or as "× more" (better for subscriptions), plus how full the chat is (`290K / 1M`). |
 | 🚦 **One clear tip** | 🟢 keep going · 🟡 reply soon · 🟠 expired small chat, fine · 🔴 expired, with what a handoff would save. |
 | 🔔 **One pop-up** | A single warning when a big chat's cache expires, and a heads-up if you send into it. Your message is never stopped. |
 | 🔄 **`/cmaxx-handoff`** | Haiku (effort: High) writes a briefing of the chat; a fresh chat picks up from it. The expired chat is never resent to the main model. |
 | 📊 **`/cmaxx-stats`** | Money and tokens saved, cache hit rate, rebuilds paid: for this chat and for all chats. |
 | ⬆️ **`/cmaxx-update`** | Updates the plugin, or at least its model and price list, so new models are priced on day one. |
-| 🔒 **Local by default** | No network and no model calls, except the two commands above, and only when you run them. |
+| 🔒 **Local by default** | No network and no model calls, except `/cmaxx-handoff` and `/cmaxx-update`, and only when you run them. |
 
 
 ## Install
 
-Requires a recent Claude Code: the desktop app, the VS Code extension, or the CLI. It's tested on 2.1.325 and later.
+Requires a recent Claude Code: the desktop app, the VS Code extension, or the CLI. It's tested on 2.1.326 and later.
 
 **Any application**  
 Just paste this repository's link (https://github.com/5m0k3/cache-maxxing) in the chat window and ask Claude to install it for you.
@@ -88,16 +88,16 @@ In the plugin's settings, under cache-maxxing:
 |---|---|---|
 | Rebuild limit ($) | 0.50 | Above this rebuild cost, the bar suggests a handoff instead of carrying on. |
 | Warning time (minutes) | 15 | How early the bar turns 🟡 before the 1-hour cache expires. |
-| Long chat size (tokens) | 300000 | When the 🟢 bar starts suggesting a handoff once you're done. |
+| Long chat size (tokens) | 250000 | When the 🟢 bar starts suggesting a handoff once you're done. |
 | Show cost as | dollars | `times` shows "40× more" instead of dollars, which suits subscription plans. |
-| Memory time | auto | `auto` is 1 hour (every Claude subscription chat). Choose `5` with an API key. |
+| Memory time | auto | `auto` follows each reply: 1 hour on a Claude subscription, 5 minutes with an API key or usage credits. `5` or `60` forces it. |
 
 ## Keep it updated
 
 Plugins from GitHub don't update by themselves: Claude Code auto-updates only Anthropic's own marketplaces by default.
 
 - **Once:** in a terminal session, `/plugin` → **Marketplaces** → cache-maxxing → **Enable auto-update**.
-- **Any time:** run `/cmaxx-update`. If a newer version is out, it updates the plugin (in the terminal) or tells you how (desktop app, VS Code). Either way it refreshes the model and price list, so a newly released model is priced at once.
+- **Any time:** run `/cmaxx-update`. If a newer version is out, it updates the plugin (in the terminal) or tells you how (desktop app, VS Code). Either way it refreshes the model and price list from Anthropic's pricing page, so a newly released model is priced at once, even if this plugin is no longer updated.
 - A chat on a newly launched model ends with `new model? try /cmaxx-update`.
 
 ## How the bar decides
@@ -124,13 +124,14 @@ Costs are estimates at standard API list prices, and a floor: a reply that uses 
 - **The bar sends nothing anywhere and never calls a model.** Everything it shows is worked out on your computer.
 - **Two commands reach outside, only when you run them:**
   - `/cmaxx-handoff` sends Claude Haiku an abbreviated copy of the chat (the last 120 messages, long ones cut, tool output left out). The briefing is saved in your project under `.claude/handoffs/`, which gets its own `.gitignore`, so briefings are never committed.
-  - `/cmaxx-update` downloads this plugin's version number and price list from this repository and sends nothing. GitHub sees your IP address, as for any download.
+  - `/cmaxx-update` downloads this plugin's version number from this repository and the prices from Anthropic's pricing page (or, if that can't be read, from this repository), and sends nothing. GitHub and Anthropic's site see your IP address, as for any download.
 - **Stored on your computer:** a small record per chat (time of the last reply, chat size, model) for 7 days, and counts for `/cmaxx-stats` (numbers only, each chat's for 90 days, the totals for good). **Never the chat's text!**
 
 ## Limitations
 
 - If your organization blocks Haiku, `/cmaxx-handoff` writes a facts-only briefing that keeps your last message, and says why.
 - The handoff's saving is an estimate: Haiku's share, the brief and a fresh chat's start are learned from your own handoffs and fresh chats (medians), priced as Claude Haiku 5.5. After `/compact` the bar estimates the chat's new size the same way until the next reply.
+- On Team and Enterprise organizations, Claude Code keeps some events from plugins you install and says so at startup ("its classic.SessionStart hook was skipped"). The bar works around it, with small differences: a resumed chat or a model switch shows after a second or two, a resumed chat with a transcript over 4 MiB that the plugin hasn't seen in the last 7 days shows after its next reply, and a forked chat's earlier history is counted again in `/cmaxx-stats`. An admin can remove the notice by listing the plugin under `appendPlugins` in the managed settings.
 - Switching model and back within the hour shows "cache reset", although the first model's cache may still be warm.
 - `/cmaxx-stats` reads an older chat's history from its transcript only up to 4 MiB; a bigger chat that started before you installed the plugin is counted from when the plugin first saw it.
 - A brand-new chat in the desktop app shows the bar only after your first message: the app starts the chat, and its plugins, at that point.

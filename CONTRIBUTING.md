@@ -10,7 +10,7 @@ Thanks for helping. This guide covers setup, the rules every change keeps, and h
 
 ## Setup
 
-You need Claude Code 2.1.325 or later, `git`, and [`bun`](https://bun.sh) (only to regenerate `prices.json`).
+You need Claude Code 2.1.326 or later, `git`, and [`bun`](https://bun.sh) (only to regenerate `prices.json`).
 
 ```sh
 git clone https://github.com/5m0k3/cache-maxxing.git
@@ -30,12 +30,12 @@ Open a Claude Code chat in this folder. It loads the **dev copy**, so your edits
 | `hooks/handoff.ts`, `hooks/handoff-skill.md` | `/cmaxx-handoff`: what is extracted, and what Haiku is told. |
 | `types/index.d.ts` | The `$.state` contract. |
 | `tests/` | `logic.test.ts` (exact texts), `handoff.test.ts`, `bar.test.tsx` (the real hooks, drawn on every surface). |
-| `prices.json` | Generated from the bundled price table; what `/cmaxx-update` downloads. |
-| `scripts/` | `dev-sync.sh`, `release.sh`, `prices-json.ts`. |
+| `prices.json` | Generated from the bundled price table; what `/cmaxx-update` downloads when Anthropic's pricing page can't be read. |
+| `scripts/` | `dev-sync.sh`, `prices-json.ts`. |
 
 ## Rules every change keeps
 
-1. **No network and no model calls**, except `/cmaxx-update` (GETs of this repository's raw files, nothing sent) and `/cmaxx-handoff` (one `$.model.complete` to Haiku). `$.http` and `$.process` appear only in the update command, and `$.model` only in the handoff. Never `$.model.fork`.
+1. **No network and no model calls**, except `/cmaxx-update` (GETs of this repository's raw files and Anthropic's pricing page, nothing sent) and `/cmaxx-handoff` (one `$.model.complete` to Haiku). `$.http` and `$.process` appear only in the update command, and `$.model` only in the handoff. Never `$.model.fork`.
 2. **Never block a message.** Warn with a pop-up; never drop or rewrite what the user sends.
 3. **Fail open.** A hook that errors must never get in Claude Code's way; storage is best-effort and the bar runs from memory.
 4. **Identical text on every surface.** `tests/bar.test.tsx` draws the bar on desktop, vscode and terminal and requires the same text. A surface-specific change adds its own test and never edits the shared expectations.
@@ -55,7 +55,7 @@ Open a Claude Code chat in this folder. It loads the **dev copy**, so your edits
 4. Commit with [Conventional Commits](https://www.conventionalcommits.org/): `fix: …`, `feat: …`, `docs: …`, `test: …`, `chore: …`. One logical change per commit.
 5. Open a pull request **against `dev`** and fill in the template. Keep it small; include a screenshot for anything visible.
 
-`main` holds released versions only. Users install `main`, so nothing lands there except through a release.
+`main` holds released versions only. Users install `main`, so nothing lands there except through a release, which the maintainer makes.
 
 ## Updating prices
 
@@ -65,13 +65,7 @@ Prices live in `PRICES` in `hooks/logic.ts`, as `[input, cache read]` per millio
 2. Set `PRICES_DATE` to today: a downloaded table only overrides the built-in one if it is newer.
 3. Run `bun scripts/prices-json.ts` and commit `prices.json` with the change.
 
-Once on `main`, everyone who runs `/cmaxx-update` gets the new prices, without a new release.
-
-## Releasing (maintainers)
-
-1. Merge `dev` into `main`, and bump `"version"` in `.claude-plugin/plugin.json`.
-2. Add the version to `CHANGELOG.md`.
-3. Run `./scripts/release.sh <version>`. It refuses unless it is on `main` with a clean tree, a fresh `prices.json`, a new `PRICES_DATE` for changed prices and passing tests. Then it tags, updates the local live copy, and pushes `main` and the tag.
+`/cmaxx-update` reads the same page itself, so a price change doesn't need a release. This table is what a fresh install starts with, and the fallback.
 
 ## License
 

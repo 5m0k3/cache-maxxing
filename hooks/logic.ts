@@ -13,43 +13,44 @@ export type Settings = {
 export const DEFAULTS: Settings = {
   rebuildLimitUsd: 0.5,
   warnMinutes: 15,
-  longChatTokens: 300_000,
+  longChatTokens: 250_000,
   costStyle: 'dollars',
   memoryMinutes: 'auto',
 }
 
 // USD per million tokens: [input, cache read], keyed by exact family-version.
-// Source: claude-api skill price list (cached 2026-11-03); rows marked * checked on
-// 2026-11-17 against platform.claude.com/docs/en/about-claude/pricing (input and cache-hit
-// columns match). shortcut: M1 moves this to prices.json with a sourceDate.
+// Every row checked on PRICES_DATE against platform.claude.com/docs/en/about-claude/pricing
+// (input and cache-hit columns).
 const PRICES: Record<string, [input: number, read: number]> = {
   'fable-5-2': [8, 0.2],
   'mythos-5-2': [8, 0.2],
   'fable-5-1': [10, 0.25],
   'mythos-5-1': [10, 0.25],
   'fable-5': [10, 1],
-  'mythos-5': [10, 1], // *
+  'mythos-5': [10, 1],
+  'opus-5-6': [4, 0.2],
   'opus-5-5': [4, 0.2],
-  'opus-5': [5, 0.5], // *
-  'opus-4-8': [5, 0.5], // *
-  'opus-4-7': [5, 0.5], // *
-  'opus-4-6': [5, 0.5], // *
-  'opus-4-5': [5, 0.5], // *
+  'opus-5': [5, 0.5],
+  'opus-4-8': [5, 0.5],
+  'opus-4-7': [5, 0.5],
+  'opus-4-6': [5, 0.5],
+  'opus-4-5': [5, 0.5],
   'opus-4-1': [15, 1.5], // retired on most platforms; pricing page, 2026-11-17
   'opus-4': [15, 1.5], // retired on most platforms; pricing page, 2026-11-17
+  'sonnet-5-6': [2, 0.1],
   'sonnet-5-5': [2, 0.1],
-  'sonnet-5': [2, 0.2], // *
-  'sonnet-4-6': [3, 0.3], // *
-  'sonnet-4-5': [3, 0.3], // *
+  'sonnet-5': [2, 0.2],
+  'sonnet-4-6': [3, 0.3],
+  'sonnet-4-5': [3, 0.3],
   'sonnet-4': [3, 0.3], // retired on most platforms; pricing page, 2026-11-17
   'haiku-5-5': [0.1, 0.01],
-  'haiku-4-5': [1, 0.1], // *
+  'haiku-4-5': [1, 0.1],
 }
 
-// Exact version match: 'claude-opus-5-6' is unknown, not Opus 5's price. Accepts
+// Exact version match: 'claude-opus-5-7' is unknown, not Opus 5's price. Accepts
 // platform prefixes (anthropic., us.anthropic.), dates, [1m], @versions and -fast.
 // The day PRICES was last checked; a downloaded table older than this is refused (/cmaxx-update).
-export const PRICES_DATE = '2026-11-17'
+export const PRICES_DATE = '2026-12-22'
 export const bundledPrices = () => ({ sourceDate: PRICES_DATE, prices: PRICES })
 
 // Prices /cmaxx-update downloaded (validated), used over the bundled table until a newer release.
@@ -63,6 +64,13 @@ function parseModel(model: string): { key: string; family: string; v: [number, n
   const m = /claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?=$|-\d{8}|\[|@|-v\d|-fast|:)/.exec(model.toLowerCase())
   if (!m) return null
   return { key: m[3] ? `${m[1]}-${m[2]}-${m[3]}` : `${m[1]}-${m[2]}`, family: m[1]!, v: [Number(m[2]), Number(m[3] ?? 0)] }
+}
+
+// The same model, whatever the spelling ([1m], a date, a platform prefix). An id that doesn't parse
+// counts as the same: better a missed switch than a false "model changed".
+export function isSameModel(a: string, b: string): boolean {
+  const x = parseModel(a), y = parseModel(b)
+  return !x || !y || x.key === y.key
 }
 
 // True for a model newer than every priced one of its family (or a family not priced at all):
@@ -282,6 +290,29 @@ export function readSettings(o: Record<string, unknown>): Settings {
   }
 }
 
+// The last main-chat reply in a transcript (JSONL), as a bar record: for a resumed chat when Claude Code's
+// own figures never arrive (Team and Enterprise organizations, issue #14). null: no reply yet, or the
+// chat was compacted after it, so its size says nothing.
+export function lastReply(jsonl: string, s: Settings): Rec | null {
+  const lines = jsonl.split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!
+    if (!line.includes('"usage"') && !line.includes('"compact_boundary"')) continue
+    let d: { type?: string; subtype?: string; isSidechain?: boolean; timestamp?: string; message?: { model?: string; usage?: Record<string, unknown> } }
+    try { d = JSON.parse(line) } catch { continue }
+    if (d.type === 'system' && d.subtype === 'compact_boundary') return null
+    const u = d.message?.usage, model = d.message?.model, at = Date.parse(d.timestamp ?? '')
+    if (d.type !== 'assistant' || d.isSidechain || !u || !model || model.startsWith('<') || !Number.isFinite(at)) continue
+    const n = (k: string) => (typeof u[k] === 'number' ? (u[k] as number) : 0)
+    const read = n('cache_read_input_tokens'), write = n('cache_creation_input_tokens'), out = n('output_tokens')
+    return {
+      at, prefix: n('input_tokens') + read + write + out, out, model, read, write,
+      ttlMin: ttlFromUsage(s.memoryMinutes, (u.cache_creation ?? {}) as Parameters<typeof ttlFromUsage>[1]), miss5: 0, warned: false, isEstimate: true,
+    }
+  }
+  return null
+}
+
 // /cmaxx-stats: counters per chat (`st:<chat id>`) and for all chats (`st:all`). Counts only, never chat text.
 export type Stats = {
   since: number // ms epoch of the first count
@@ -440,4 +471,24 @@ export function validatePrices(json: unknown, bundledDate: string): { sourceDate
     prices[k] = [input, read]
   }
   return { sourceDate: j.sourceDate, prices }
+}
+
+// Anthropic's pricing page (markdown) as a price table, so /cmaxx-update prices new models even if this
+// repo is never updated again. Columns are found by their header, so a reordered table still reads right and a
+// changed one gives no or bad rows, which validatePrices refuses.
+// shortcut: only the first of a model's rows is read (Haiku 5.5's up-to-100K price; its higher band is in
+// priceOf). Read the bands from the page when a second model gets them.
+export function pricesFromDocs(md: string): Record<string, [number, number]> {
+  const out: Record<string, [number, number]> = {}
+  let cols: [number, number] = [-1, -1]
+  for (const line of md.split('\n')) {
+    const cells = line.split('|').map(c => c.trim())
+    if (cells[1] === 'Model') // each table's own header: the batch and fast-mode tables have no such columns
+      cols = [cells.findIndex(c => /^base input/i.test(c)), cells.findIndex(c => /^cache (?:hits|reads?)/i.test(c))]
+    const m = /^Claude ([A-Z][a-z]+) (\d+)(?:\.(\d+))?(?![\d.])/.exec(cells[1] ?? '')
+    if (!m || cols.includes(-1)) continue
+    const usd = (i: number) => Number(/^\$([\d.]+) \/ MTok/.exec(cells[i] ?? '')?.[1])
+    out[[m[1]!.toLowerCase(), m[2], m[3]].filter(Boolean).join('-')] ??= [usd(cols[0]), usd(cols[1])]
+  }
+  return out
 }
